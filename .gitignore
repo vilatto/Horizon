@@ -38,6 +38,10 @@ ENV/
 
 # Data files (keep structure, ignore content)
 data/config.json
+data/config.json.*
+data/config.*.bak
+data/user-profiles/
+data/*.md
 data/seen.json
 data/summaries/*.md
 data/subscribers.json
@@ -45,6 +49,7 @@ data/mcp.secrets.json
 data/mcp-secrets.json
 data/mcp-runs/
 data/x_cookies_*.json
+data/reddit_cookies*.json
 data/wechat_session.json
 
 docs/_posts/*.md
