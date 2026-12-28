@@ -230,22 +230,24 @@ def scrape(monkeypatch, tmp_path):
     fake.get_event_loop = lambda: SimpleNamespace(time=lambda: next(clock))
     monkeypatch.setattr(twitter_playwright, "asyncio", fake)
 
-    def run(initial=None, *, after_scroll=None, scrolls=1, at_bottom=False, errors=None):
+    def run(
+        initial=None, *, after_scroll=None, scrolls=1, at_bottom=False, errors=None, operation="UserTweets"
+    ):
         handlers = {}
         scrolled = iter(range(1, 1000))
 
-        async def send(operation, result, **extra):
+        async def send(name, result, **extra):
             payload = {"data": {"user": {"result": result}}, **extra}
-            await handlers["response"](SimpleNamespace(url=operation, json=AsyncMock(return_value=payload)))
+            await handlers["response"](SimpleNamespace(url=name, json=AsyncMock(return_value=payload)))
 
         async def load(*args, **kwargs):
             await send("UserByScreenName", ACCOUNT)
             if initial is not None:
-                await send("UserTweets", initial, errors=errors)
+                await send(operation, initial, errors=errors)
 
         async def scroll(*args):
             if next(scrolled) == scrolls and after_scroll is not None:
-                await send("UserTweets", after_scroll)
+                await send(operation, after_scroll)
 
         page = SimpleNamespace(
             on=handlers.__setitem__, goto=load, mouse=SimpleNamespace(move=scroll),
@@ -262,6 +264,12 @@ def scrape(monkeypatch, tmp_path):
 def test_waits_for_posts(scrape, initial):
     tweets = scrape(initial, after_scroll=_timeline({"user": ACCOUNT}, POST))
     assert [tweet["text"] for tweet in tweets] == ["New post"]
+
+
+@pytest.mark.parametrize("operation", ["UserTweets", "UserOriginalsTimeline"])
+def test_reads_posts_from_each_profile_timeline_operation(scrape, operation):
+    tweets = scrape(_timeline(POST), operation=operation)
+    assert [tweet["text"] for tweet in tweets or []] == ["New post"]
 
 
 @pytest.mark.parametrize("at_bottom, last_scroll", [(True, 3), (False, 11)], ids=["at-bottom", "time-limit"])

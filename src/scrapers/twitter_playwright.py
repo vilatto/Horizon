@@ -28,6 +28,9 @@ except ImportError:
     PLAYWRIGHT_AVAILABLE = False
     Stealth = None  # type: ignore[misc,assignment]
 
+# GraphQL operations that carry a profile's posts. X now uses the second for the Posts tab.
+_TIMELINE_OPERATIONS = ("UserTweets", "UserOriginalsTimeline")
+
 
 def _get_proxy() -> str:
     """Resolve proxy from common env vars (PROXY, http_proxy, all_proxy)."""
@@ -277,7 +280,7 @@ class TwitterPlaywrightScraper(BaseScraper):
 
         async def handle_response(response):
             nonlocal timeline_loaded
-            if "UserTweets" not in response.url:
+            if not any(operation in response.url for operation in _TIMELINE_OPERATIONS):
                 return
             try:
                 data = await response.json()
