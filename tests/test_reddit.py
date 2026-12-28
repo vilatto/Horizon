@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import AsyncMock
@@ -16,7 +17,7 @@ from src.models import (
 from src.scrapers.reddit import REDDIT_HEADERS, RedditScraper
 
 
-def _make_config(fetch_comments: int = 1, profile: str | None = None) -> RedditConfig:
+def _make_config(fetch_comments: int = 1, profile: str | None = None, min_score: int = 1) -> RedditConfig:
     return RedditConfig(
         enabled=True,
         subreddits=[
@@ -25,7 +26,7 @@ def _make_config(fetch_comments: int = 1, profile: str | None = None) -> RedditC
                 enabled=True,
                 sort="hot",
                 fetch_limit=1,
-                min_score=1,
+                min_score=min_score,
                 profile=profile,
             )
         ],
@@ -295,6 +296,37 @@ def test_login_redirect_is_not_an_empty_listing():
     assert "JSON: HTTP 403; HTML: redirected to login" in result.failures["u/tester"]
 
 
+def test_target_network_blocks_report_platform_restriction_not_empty_success():
+    def handler(request):
+        if request.url.path == "/login/":
+            return httpx.Response(200, text="Log in")
+        if request.url.host == "old.reddit.com":
+            return httpx.Response(302, headers={"Location": "/login/?reason=lor2"})
+        if request.url.path.endswith(".json"):
+            return httpx.Response(403, text="<html>You've been blocked by network security.</html>")
+        return httpx.Response(404, headers={"Content-Type": "application/atom+xml"})
+
+    async def run():
+        config = RedditConfig(
+            subreddits=[RedditSubredditConfig(
+                subreddit="MachineLearning", sort="hot", fetch_limit=15, min_score=50,
+            )],
+            users=[RedditUserConfig(username="iamthatis", sort="new", fetch_limit=10)],
+            fetch_comments=0,
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await RedditScraper(config, client).fetch(datetime.now(timezone.utc))
+
+    result = asyncio.run(run())
+    assert result.status == "failure"
+    assert result.successful == 0
+    assert result.items == []
+    assert set(result.failures) == {"r/MachineLearning", "u/iamthatis"}
+    for failure in result.failures.values():
+        assert "JSON: HTTP 403 (blocked by Reddit network security)" in failure
+        assert "Check whether" not in failure
+
+
 def test_reddit_listing_old_failure_falls_back_to_json_then_rss():
     requests = []
 
@@ -328,7 +360,7 @@ def test_reddit_listing_old_failure_falls_back_to_json_then_rss():
     transport = httpx.MockTransport(handler)
     client = httpx.AsyncClient(transport=transport)
     scraper = RedditScraper(
-        _make_config(fetch_comments=3, profile="rss-profile"), client
+        _make_config(fetch_comments=3, profile="rss-profile", min_score=0), client
     )
 
     items = asyncio.run(scraper.fetch(datetime(2029, 12, 31, tzinfo=timezone.utc))).items
@@ -510,6 +542,34 @@ _RSS_FEED = """<feed xmlns="http://www.w3.org/2005/Atom">
 </feed>"""
 
 
+def test_target_min_score_cannot_be_satisfied_by_scoreless_rss():
+    requests = []
+
+    def handler(request):
+        requests.append(request.url.path)
+        if request.url.path == "/login/":
+            return httpx.Response(200, text="Log in")
+        if request.url.host == "old.reddit.com":
+            return httpx.Response(302, headers={"Location": "/login/?reason=lor2"})
+        if request.url.path.endswith(".json"):
+            return httpx.Response(403, text="blocked")
+        return httpx.Response(200, text=_RSS_FEED)
+
+    async def run():
+        config = RedditConfig(subreddits=[RedditSubredditConfig(
+            subreddit="MachineLearning", sort="hot", fetch_limit=15, min_score=50,
+        )], fetch_comments=0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await RedditScraper(config, client).fetch(datetime(2029, 12, 31, tzinfo=timezone.utc))
+
+    result = asyncio.run(run())
+    assert result.status == "failure"
+    assert result.successful == 0
+    assert result.items == []
+    assert "RSS: cannot enforce min_score=50 because Reddit RSS omits scores" in result.failures["r/MachineLearning"]
+    assert requests[-1] == "/r/MachineLearning/hot/.rss"
+
+
 @pytest.mark.parametrize("mode", ["html", "json", "blocked", "timeout", "disabled", "cancelled"])
 def test_rss_fallback_fetches_comments_best_effort(mode):
     requests = []
@@ -537,7 +597,7 @@ def test_rss_fallback_fetches_comments_best_effort(mode):
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            scraper = RedditScraper(_make_config(fetch_comments=0 if mode == "disabled" else 1), client)
+            scraper = RedditScraper(_make_config(fetch_comments=0 if mode == "disabled" else 1, min_score=0), client)
             return await scraper.fetch(datetime(2029, 12, 31, tzinfo=timezone.utc))
 
     if mode == "cancelled":
@@ -582,7 +642,7 @@ def test_rss_only_fetches_comments_for_recent_identifiable_posts(entry_id, link,
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=feed))) as client:
-            config = _make_config()
+            config = _make_config(min_score=0)
             scraper = RedditScraper(config, client)
             scraper._fetch_comments = AsyncMock(return_value=[])
             items = await scraper._fetch_subreddit_rss(config.subreddits[0], datetime(2029, 12, 31, tzinfo=timezone.utc))
@@ -611,7 +671,7 @@ def test_rss_fallback_retries_once_after_429(monkeypatch):
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            scraper = RedditScraper(_make_config(fetch_comments=0), client)
+            scraper = RedditScraper(_make_config(fetch_comments=0, min_score=0), client)
             return await scraper.fetch(datetime(2029, 12, 31, tzinfo=timezone.utc))
 
     result = asyncio.run(run())
@@ -636,7 +696,7 @@ def test_rss_fallback_passes_time_filter(sort, expected):
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             cfg = RedditSubredditConfig(
-                subreddit="LocalLLaMA", sort=sort, time_filter="week"
+                subreddit="LocalLLaMA", sort=sort, time_filter="week", min_score=0
             )
             scraper = RedditScraper(_make_config(fetch_comments=0), client)
             await scraper._fetch_subreddit_rss(
@@ -662,7 +722,7 @@ def test_rss_fallback_decodes_only_html(kind, body, expected):
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=feed))) as client:
-            config = _make_config(fetch_comments=0)
+            config = _make_config(fetch_comments=0, min_score=0)
             scraper = RedditScraper(config, client)
             return await scraper._fetch_subreddit_rss(
                 config.subreddits[0], datetime(2029, 12, 31, tzinfo=timezone.utc)
@@ -796,3 +856,91 @@ def test_comments_of_at_most_two_posts_are_requested_at_once():
 
     assert [len(found) for found in comments] == [2] * 6
     assert most == 2
+
+
+def _export_session(tmp_path, *cookies):
+    path = tmp_path / "reddit_cookies.json"
+    path.write_text(json.dumps(list(cookies)), encoding="utf-8")
+    return str(path)
+
+
+def _fetch_with_session(cookie_file, handler, **config):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            settings = _make_config(fetch_comments=0).model_copy(update={"cookie_file": cookie_file, **config})
+            return await RedditScraper(settings, client).fetch(datetime(2020, 1, 1, tzinfo=timezone.utc))
+
+    return asyncio.run(run())
+
+
+def test_saved_session_is_sent_only_with_unexpired_reddit_cookies(tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("Cookie"))
+        return httpx.Response(200, text=_old_listing_html())
+
+    cookie_file = _export_session(
+        tmp_path,
+        {"name": "reddit_session", "value": "own", "domain": ".reddit.com"},
+        {"name": "loid", "value": "id", "domain": "www.reddit.com", "expirationDate": 4102444800},
+        {"name": "old", "value": "stale", "domain": ".reddit.com", "expirationDate": 1},
+        {"name": "other", "value": "leak", "domain": ".notreddit.com"},
+    )
+    result = _fetch_with_session(cookie_file, handler)
+
+    assert result.successful == 1
+    assert seen == ["reddit_session=own; loid=id"]
+
+
+def test_saved_session_does_not_follow_a_redirect_to_another_site(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen.setdefault(request.url.host, request.headers.get("Cookie"))
+        if request.url.host == "old.reddit.com":
+            return httpx.Response(302, headers={"Location": "https://elsewhere.example/"})
+        return httpx.Response(404)
+
+    cookie_file = _export_session(tmp_path, {"name": "reddit_session", "value": "own", "domain": ".reddit.com"})
+    _fetch_with_session(cookie_file, handler)
+
+    assert seen["old.reddit.com"] == "reddit_session=own"
+    assert seen["elsewhere.example"] is None
+
+
+def test_rejected_session_is_reported_as_such(tmp_path):
+    def handler(request):
+        if request.url.path.startswith("/login"):
+            return httpx.Response(200, text="log in")
+        return httpx.Response(302, headers={"Location": "https://old.reddit.com/login/"})
+
+    cookie_file = _export_session(tmp_path, {"name": "reddit_session", "value": "own", "domain": ".reddit.com"})
+    failure = _fetch_with_session(cookie_file, handler).failures["r/LocalLLaMA"]
+
+    assert "saved Reddit session" in failure
+    assert "own" not in failure
+
+
+@pytest.mark.parametrize("content", ["not json", '{"cookies": []}', "[]", '[{"name": "x"}]'])
+def test_unusable_session_file_is_reported_and_access_stays_anonymous(tmp_path, content):
+    path = tmp_path / "reddit_cookies.json"
+    path.write_text(content, encoding="utf-8")
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("Cookie"))
+        return httpx.Response(200, text=_old_listing_html())
+
+    result = _fetch_with_session(str(path), handler)
+
+    assert "cookie_file" in result.failures
+    assert result.successful == 1
+    assert seen == [None]
+
+
+def test_missing_session_file_means_anonymous_access(tmp_path):
+    result = _fetch_with_session(
+        str(tmp_path / "absent.json"), lambda _: httpx.Response(200, text=_old_listing_html())
+    )
+    assert result.failures == {}

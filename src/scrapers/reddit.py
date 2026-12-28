@@ -3,10 +3,13 @@
 import asyncio
 import calendar
 import io
+import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, List, Optional, cast
 from urllib.parse import urljoin, urlsplit
 
@@ -58,8 +61,35 @@ def _check_listing(response: httpx.Response) -> None:
 
 def _failure_reason(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code == 403 and "blocked by network security" in exc.response.text.lower():
+            return "HTTP 403 (blocked by Reddit network security)"
         return f"HTTP {exc.response.status_code}"
     return str(exc) if isinstance(exc, RedditBlockedError) else type(exc).__name__
+
+
+def _load_session(cookie_file: str) -> Optional[str]:
+    """Return a Cookie header from the user's exported reddit.com login, or None without a file.
+
+    Errors never quote the file, because its values are login credentials.
+    """
+    path = Path(cookie_file)
+    if not path.exists():
+        return None
+    try:
+        exported = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(exported, list):
+            raise TypeError
+        pairs = [
+            f"{cookie['name']}={cookie['value']}"
+            for cookie in exported
+            if f".{cookie['domain'].lstrip('.')}".endswith(".reddit.com")
+            and float(cookie.get("expirationDate") or "inf") > time.time()
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("Invalid Reddit cookie file: expected a JSON array of exported cookies") from None
+    if not pairs:
+        raise ValueError("Reddit cookie file has no unexpired reddit.com cookies")
+    return "; ".join(pairs)
 
 
 class RedditScraper(BaseScraper):
@@ -69,11 +99,36 @@ class RedditScraper(BaseScraper):
         super().__init__(config.model_dump(), http_client)
         self.reddit_config = config
         self._comment_semaphore = asyncio.Semaphore(MAX_COMMENT_CONCURRENCY)
+        self._session: Optional[str] = None
+
+    def _headers(self, accept: str = REDDIT_HEADERS["Accept"]) -> dict[str, str]:
+        # A per-request header: httpx drops it on redirects, so it cannot reach another site.
+        session = {"Cookie": self._session} if self._session else {}
+        return {**REDDIT_HEADERS, "Accept": accept, **session}
+
+    def _access_failure(self, reasons: str) -> RedditBlockedError:
+        if self._session:
+            return RedditBlockedError(
+                f"The saved Reddit session was not accepted ({reasons}). Export a fresh cookie file."
+            )
+        return RedditBlockedError(
+            f"Anonymous Reddit access failed ({reasons}). Anonymous access is unavailable; "
+            "Reddit may require authorized access from this network."
+        )
 
     async def fetch(self, since: datetime) -> FetchResult:
         result = FetchResult()
         if not self.config.get("enabled", True):
             return result
+
+        if self.reddit_config.cookie_file:
+            try:
+                self._session = _load_session(self.reddit_config.cookie_file)
+            except ValueError as exc:
+                result.fail("cookie_file", exc)
+            else:
+                if self._session is None:
+                    logger.info("No Reddit cookie file found; using anonymous access")
 
         for sub_cfg in self.reddit_config.subreddits:
             if sub_cfg.enabled:
@@ -108,9 +163,8 @@ class RedditScraper(BaseScraper):
             try:
                 return await self._fetch_subreddit_rss(cfg, since)
             except (httpx.HTTPError, RedditBlockedError) as exc:
-                raise RedditBlockedError(
-                    f"Anonymous Reddit access failed (HTML: {html_reason}; JSON: {blocked}; "
-                    f"RSS: {_failure_reason(exc)}). Check whether the subreddit is public."
+                raise self._access_failure(
+                    f"HTML: {html_reason}; JSON: {blocked}; RSS: {_failure_reason(exc)}"
                 ) from exc
         except httpx.HTTPError as exc:
             raise RedditBlockedError(
@@ -145,16 +199,17 @@ class RedditScraper(BaseScraper):
         response = await self._get_with_retry(
             rss_url,
             params,
-            {
-                **REDDIT_HEADERS,
-                "Accept": "application/atom+xml,application/xml,text/xml,*/*",
-            },
+            self._headers("application/atom+xml,application/xml,text/xml,*/*"),
         )
         _check_listing(response)
 
         feed = feedparser.parse(io.BytesIO(response.content))
         if feed.bozo and not feed.entries:
             raise RedditBlockedError("invalid feed")
+        if cfg.min_score > 0:
+            raise RedditBlockedError(
+                f"cannot enforce min_score={cfg.min_score} because Reddit RSS omits scores"
+            )
         items = []
         for entry in feed.entries[: cfg.fetch_limit]:
             published_at = self._parse_rss_date(entry)
@@ -236,7 +291,7 @@ class RedditScraper(BaseScraper):
 
         response = await self.client.get(
             url, params=params, follow_redirects=True,
-            headers={**REDDIT_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*"},
+            headers=self._headers("text/html,application/xhtml+xml,*/*"),
         )
         _check_listing(response)
 
@@ -358,10 +413,7 @@ class RedditScraper(BaseScraper):
             try:
                 return await self._fetch_user_html(cfg, since)
             except (httpx.HTTPError, RedditBlockedError) as exc:
-                raise RedditBlockedError(
-                    f"Anonymous Reddit access failed (JSON: {blocked}; HTML: {_failure_reason(exc)}). "
-                    "Check whether the user profile is public."
-                ) from exc
+                raise self._access_failure(f"JSON: {blocked}; HTML: {_failure_reason(exc)}") from exc
         if not data:
             return []
 
@@ -391,7 +443,7 @@ class RedditScraper(BaseScraper):
         response = await self._get_with_retry(
             url,
             params,
-            {**REDDIT_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*"},
+            self._headers("text/html,application/xhtml+xml,*/*"),
         )
         _check_listing(response)
 
@@ -509,10 +561,7 @@ class RedditScraper(BaseScraper):
             response = await self.client.get(
                 url,
                 params=params,
-                headers={
-                    **REDDIT_HEADERS,
-                    "Accept": "text/html,application/xhtml+xml,*/*",
-                },
+                headers=self._headers("text/html,application/xhtml+xml,*/*"),
                 follow_redirects=True,
             )
             response.raise_for_status()
@@ -642,11 +691,14 @@ class RedditScraper(BaseScraper):
         return response
 
     async def _reddit_get(self, url: str, params: dict) -> Optional[Any]:
-        response = await self._get_with_retry(url, params, REDDIT_HEADERS)
+        response = await self._get_with_retry(url, params, self._headers())
         if response.status_code == 403 and "/comments/" in url:
             logger.info("Reddit blocked comments request for %s; continuing without comments", url)
             return None
         if response.status_code == 403:
-            raise RedditBlockedError("HTTP 403")
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise RedditBlockedError(_failure_reason(exc)) from exc
         _check_listing(response)
         return response.json()

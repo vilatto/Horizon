@@ -145,7 +145,7 @@ def test_reddit_listing_propagates_route(route, source):
 
 
 def test_reddit_rss_fallback_category_in_metadata(route):
-    cfg = RedditSubredditConfig(subreddit="LocalLLaMA", sort="hot", **route)
+    cfg = RedditSubredditConfig(subreddit="LocalLLaMA", sort="hot", min_score=0, **route)
     config = RedditConfig(enabled=True, subreddits=[cfg], fetch_comments=0)
 
     rss_xml = f"""<?xml version="1.0"?>

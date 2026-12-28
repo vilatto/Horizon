@@ -448,6 +448,7 @@ class RedditConfig(BaseModel):
     subreddits: List[RedditSubredditConfig] = Field(default_factory=list)
     users: List[RedditUserConfig] = Field(default_factory=list)
     fetch_comments: int = 5  # top comments per post, 0 to disable
+    cookie_file: Optional[str] = None  # browser-exported reddit.com cookies of the user's own login
 
 
 class TelegramChannelConfig(BaseModel):
