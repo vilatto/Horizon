@@ -20,7 +20,7 @@ from ..cli.icons import get_icons
 from ..common.retry import retry_delay_within_budget
 from ..common.url_security import UnsafeURLError, safe_request, validate_http_url
 from ..models import ContentItem, WebhookConfig
-from . import feishu, wecom
+from . import feishu, slack, wecom
 
 logger = logging.getLogger(__name__)
 
@@ -468,6 +468,20 @@ class WebhookNotifier:
             "message_kind": "summary",
             "summary": summary,
         }
+        if self.config.platform == "slack":
+            # Clean first: flattening HTML changes the length that Slack counts.
+            # The title is sent separately, so drop the digest's own heading.
+            body = re.sub(r"\A# .*\n+", "", _format_markdown_for_webhook(summary))
+            parts = slack.split_digest(body)
+            title = message["message_title"]
+            return [
+                {
+                    **message,
+                    "message_title": f"{title} ({n}/{len(parts)})" if len(parts) > 1 else title,
+                    "summary": part,
+                }
+                for n, part in enumerate(parts, 1)
+            ]
         if self._is_wecom():
             _, body, _ = self._render_request_components(message)
             if wecom.needs_card(body):
