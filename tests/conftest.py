@@ -16,6 +16,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+@pytest.fixture(autouse=True)
+def no_reddit_pause(monkeypatch):
+    """Keep the scraper's deliberate waits out of the test suite."""
+    async def skip():
+        pass
+
+    monkeypatch.setattr("src.scrapers.reddit._pause", skip)
+
+
 @pytest.fixture
 def markdown_request():
     """Capture the real POST and check that its timeout stays local to that request."""

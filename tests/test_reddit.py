@@ -14,7 +14,10 @@ from src.models import (
     RedditUserConfig,
     SourceType,
 )
-from src.scrapers.reddit import REDDIT_HEADERS, RedditScraper
+from src.scrapers import reddit
+from src.scrapers.reddit import MAX_REQUESTS_PER_RUN, REDDIT_HEADERS, RedditScraper, RedditStoppedError
+
+REAL_PAUSE = reddit._pause  # conftest replaces it while a test runs
 
 
 def _make_config(fetch_comments: int = 1, profile: str | None = None, min_score: int = 1) -> RedditConfig:
@@ -105,9 +108,13 @@ def test_reddit_429_http_date_respects_wait_budget(monkeypatch, delay, status, a
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     scraper = RedditScraper(_make_config(fetch_comments=0), client)
 
-    response = asyncio.run(scraper._get_with_retry("https://www.reddit.com/test", {}, REDDIT_HEADERS))
+    request = scraper._get_with_retry("https://www.reddit.com/test", {}, REDDIT_HEADERS)
+    if status == 429:
+        with pytest.raises(RedditStoppedError):
+            asyncio.run(request)
+    else:
+        assert asyncio.run(request).status_code == status
     asyncio.run(client.aclose())
-    assert response.status_code == status
     assert len(requests) == attempts
     assert sleep.await_count == attempts - 1
     if sleep.await_count:
@@ -836,7 +843,7 @@ def test_reddit_user_json_blocked_falls_back_to_old_html(attribute, expected):
     assert result.items[0].metadata["score"] == expected
 
 
-def test_comments_of_at_most_two_posts_are_requested_at_once():
+def test_comments_are_requested_one_at_a_time():
     running, most = 0, 0
 
     async def handler(request):
@@ -855,7 +862,7 @@ def test_comments_of_at_most_two_posts_are_requested_at_once():
     comments = asyncio.run(run())
 
     assert [len(found) for found in comments] == [2] * 6
-    assert most == 2
+    assert most == 1
 
 
 def _export_session(tmp_path, *cookies):
@@ -944,3 +951,157 @@ def test_missing_session_file_means_anonymous_access(tmp_path):
         str(tmp_path / "absent.json"), lambda _: httpx.Response(200, text=_old_listing_html())
     )
     assert result.failures == {}
+
+
+def _reddit_listing(count):
+    stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+    return "".join(
+        f'<div class="thing link self" data-fullname="t3_p{n}" data-subreddit="LocalLLaMA" data-author="a"'
+        f' data-score="42" data-timestamp="{stamp}" data-permalink="/r/LocalLLaMA/comments/p{n}/x/">'
+        f'<a class="title" href="#">Post {n}</a></div>'
+        for n in range(count)
+    )
+
+
+def _fetch_recorded(config, handler):
+    """Run a fetch, recording each request path and each random pause in order."""
+    events = []
+
+    def record(request):
+        events.append(request.url.path)
+        return handler(request)
+
+    async def pause():
+        events.append("pause")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as client:
+            return await RedditScraper(config, client).fetch(datetime(2020, 1, 1, tzinfo=timezone.utc))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(reddit, "_pause", pause)
+        return asyncio.run(run()), events
+
+
+def _listing_config(posts, fetch_comments=1):
+    config = _make_config(fetch_comments=fetch_comments)
+    config.subreddits[0].fetch_limit = posts
+    return config
+
+
+def _posts_with_comments(request):
+    html = _old_comments_html() if "/comments/" in request.url.path else _reddit_listing(3)
+    return httpx.Response(200, text=html)
+
+
+def test_every_request_after_the_first_waits_for_a_random_pause():
+    result, events = _fetch_recorded(_listing_config(3), _posts_with_comments)
+
+    assert len(result.items) == 3
+    assert [event == "pause" for event in events] == [False, True, False, True, False, True, False]
+
+
+def test_pause_is_random_within_three_to_eight_seconds(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr("src.scrapers.reddit.asyncio.sleep", sleep)
+
+    async def run():
+        for _ in range(50):
+            await REAL_PAUSE()
+
+    asyncio.run(run())
+    delays = [call.args[0] for call in sleep.await_args_list]
+    assert all(3 <= delay <= 8 for delay in delays)
+    assert len(set(delays)) > 1
+
+
+def test_request_limit_keeps_posts_and_is_reported():
+    def handler(request):
+        if "/comments/" in request.url.path:
+            return httpx.Response(200, text="<html></html>")
+        return httpx.Response(200, text=_reddit_listing(40))
+
+    result, events = _fetch_recorded(_listing_config(40), handler)
+
+    assert len([event for event in events if event != "pause"]) == MAX_REQUESTS_PER_RUN == 30
+    assert len(result.items) == 40
+    assert "30 requests" in result.failures["requests"]
+
+
+@pytest.mark.parametrize("blocked_path", ["/r/LocalLLaMA/hot/", "/r/LocalLLaMA/comments/p0/"])
+def test_429_on_html_pages_waits_and_retries_the_same_page(monkeypatch, blocked_path):
+    sleep = AsyncMock()
+    monkeypatch.setattr("src.scrapers.reddit.asyncio.sleep", sleep)
+    limited = []
+
+    def handler(request):
+        if request.url.path == blocked_path and not limited:
+            limited.append(request)
+            return httpx.Response(429, headers={"Retry-After": "7"})
+        return _posts_with_comments(request)
+
+    result, events = _fetch_recorded(_listing_config(1), handler)
+
+    sleep.assert_awaited_once_with(7)
+    assert events.count(blocked_path) == 2
+    assert not any(event.endswith(".json") for event in events)
+    assert result.status == "success"
+
+
+@pytest.mark.parametrize("retry_after, attempts", [("3600", 1), ("1", 2)])
+def test_persistent_429_ends_the_reddit_run(monkeypatch, retry_after, attempts):
+    monkeypatch.setattr("src.scrapers.reddit.asyncio.sleep", AsyncMock())
+    result, events = _fetch_recorded(
+        _make_two_subreddit_config(), lambda _: httpx.Response(429, headers={"Retry-After": retry_after})
+    )
+
+    assert [event for event in events if event != "pause"] == ["/r/LocalLLaMA/hot/"] * attempts
+    assert {"r/LocalLLaMA", "r/MachineLearning"} <= set(result.failures)
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_rejected_session_stops_without_trying_other_routes(tmp_path, redirect):
+    def handler(request):
+        if request.url.path.startswith("/login"):
+            return httpx.Response(200, text="log in")
+        if redirect:
+            return httpx.Response(302, headers={"Location": "https://old.reddit.com/login/"})
+        return httpx.Response(403)
+
+    config = _make_two_subreddit_config()
+    config.cookie_file = _export_session(tmp_path, {"name": "s", "value": "v", "domain": ".reddit.com"})
+    result, events = _fetch_recorded(config, handler)
+
+    assert events == ["/r/LocalLLaMA/hot/"] + ["/login/"] * redirect
+    assert {"r/LocalLLaMA", "r/MachineLearning"} <= set(result.failures)
+
+
+def test_session_rejected_while_reading_comments_keeps_the_posts(tmp_path):
+    def handler(request):
+        if "/comments/" in request.url.path:
+            return httpx.Response(403)
+        return httpx.Response(200, text=_reddit_listing(3))
+
+    config = _listing_config(3)
+    config.cookie_file = _export_session(tmp_path, {"name": "s", "value": "v", "domain": ".reddit.com"})
+    result, events = _fetch_recorded(config, handler)
+
+    assert len(result.items) == 3
+    assert len([event for event in events if event != "pause"]) == 2
+    assert "saved Reddit session" in result.failures["requests"]
+
+
+def test_cookies_set_by_reddit_do_not_replace_the_saved_session(tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("Cookie"))
+        response = _posts_with_comments(request)
+        response.headers["Set-Cookie"] = "s=anonymous; Domain=.reddit.com; Path=/"
+        return response
+
+    config = _listing_config(3)
+    config.cookie_file = _export_session(tmp_path, {"name": "s", "value": "v", "domain": ".reddit.com"})
+    _fetch_recorded(config, handler)
+
+    assert seen == ["s=v"] * 4

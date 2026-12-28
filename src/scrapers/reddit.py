@@ -5,6 +5,7 @@ import calendar
 import io
 import json
 import logging
+import random
 import re
 import time
 from datetime import datetime, timezone
@@ -46,16 +47,32 @@ REDDIT_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": f"{REDDIT_BASE}/",
 }
-MAX_COMMENT_CONCURRENCY = 2
+REQUEST_PAUSE_SECONDS = (3, 8)
+MAX_REQUESTS_PER_RUN = 30
 
 
 class RedditBlockedError(Exception):
     """An anonymous Reddit listing was blocked or unavailable."""
 
 
+class RedditStoppedError(Exception):
+    """No more Reddit requests may be sent in this run.
+
+    Deliberately not a RedditBlockedError or httpx error: those try the next route.
+    """
+
+
+async def _pause() -> None:
+    await asyncio.sleep(random.uniform(*REQUEST_PAUSE_SECONDS))
+
+
+def _is_login_page(response: httpx.Response) -> bool:
+    return response.url.path.rstrip("/") == "/login"
+
+
 def _check_listing(response: httpx.Response) -> None:
     response.raise_for_status()
-    if response.url.path.rstrip("/") == "/login":
+    if _is_login_page(response):
         raise RedditBlockedError("redirected to login")
 
 
@@ -98,23 +115,20 @@ class RedditScraper(BaseScraper):
     def __init__(self, config: RedditConfig, http_client: httpx.AsyncClient):
         super().__init__(config.model_dump(), http_client)
         self.reddit_config = config
-        self._comment_semaphore = asyncio.Semaphore(MAX_COMMENT_CONCURRENCY)
         self._session: Optional[str] = None
+        self._request_lock = asyncio.Lock()
+        self._request_count = 0
+        self._stop_reason: Optional[str] = None
 
     def _headers(self, accept: str = REDDIT_HEADERS["Accept"]) -> dict[str, str]:
         # A per-request header: httpx drops it on redirects, so it cannot reach another site.
         session = {"Cookie": self._session} if self._session else {}
         return {**REDDIT_HEADERS, "Accept": accept, **session}
 
-    def _access_failure(self, reasons: str) -> RedditBlockedError:
-        if self._session:
-            return RedditBlockedError(
-                f"The saved Reddit session was not accepted ({reasons}). Export a fresh cookie file."
-            )
-        return RedditBlockedError(
-            f"Anonymous Reddit access failed ({reasons}). Anonymous access is unavailable; "
-            "Reddit may require authorized access from this network."
-        )
+    def _stop(self, reason: str) -> RedditStoppedError:
+        self._stop_reason = reason
+        logger.warning("Stopping Reddit requests for this run: %s", reason)
+        return RedditStoppedError(reason)
 
     async def fetch(self, since: datetime) -> FetchResult:
         result = FetchResult()
@@ -138,6 +152,9 @@ class RedditScraper(BaseScraper):
             if user_cfg.enabled:
                 await result.collect(f"u/{user_cfg.username}", self._fetch_user(user_cfg, since))
 
+        # Posts are kept when comments hit the stop, so report it separately.
+        if self._stop_reason:
+            result.fail("requests", RedditStoppedError(self._stop_reason))
         return result
 
     async def _fetch_subreddit(
@@ -163,8 +180,10 @@ class RedditScraper(BaseScraper):
             try:
                 return await self._fetch_subreddit_rss(cfg, since)
             except (httpx.HTTPError, RedditBlockedError) as exc:
-                raise self._access_failure(
-                    f"HTML: {html_reason}; JSON: {blocked}; RSS: {_failure_reason(exc)}"
+                raise RedditBlockedError(
+                    f"Anonymous Reddit access failed (HTML: {html_reason}; JSON: {blocked}; "
+                    f"RSS: {_failure_reason(exc)}). Anonymous access is unavailable; "
+                    "Reddit may require authorized access from this network."
                 ) from exc
         except httpx.HTTPError as exc:
             raise RedditBlockedError(
@@ -289,9 +308,10 @@ class RedditScraper(BaseScraper):
         if cfg.sort in ("top", "controversial"):
             params["t"] = cfg.time_filter
 
-        response = await self.client.get(
-            url, params=params, follow_redirects=True,
-            headers=self._headers("text/html,application/xhtml+xml,*/*"),
+        response = await self._get_with_retry(
+            url,
+            params,
+            self._headers("text/html,application/xhtml+xml,*/*"),
         )
         _check_listing(response)
 
@@ -413,7 +433,10 @@ class RedditScraper(BaseScraper):
             try:
                 return await self._fetch_user_html(cfg, since)
             except (httpx.HTTPError, RedditBlockedError) as exc:
-                raise self._access_failure(f"JSON: {blocked}; HTML: {_failure_reason(exc)}") from exc
+                raise RedditBlockedError(
+                    f"Anonymous Reddit access failed (JSON: {blocked}; HTML: {_failure_reason(exc)}). "
+                    "Anonymous access is unavailable; Reddit may require authorized access from this network."
+                ) from exc
         if not data:
             return []
 
@@ -532,11 +555,10 @@ class RedditScraper(BaseScraper):
         url = f"{REDDIT_BASE}/r/{subreddit}/comments/{post_id}.json"
         params = {"limit": fetch_limit, "depth": 1, "sort": "top", "raw_json": 1}
 
-        async with self._comment_semaphore:
-            html_comments = await self._fetch_comments_html(subreddit, post_id, fetch_limit)
-            if html_comments:
-                return html_comments
-            data = await self._reddit_get(url, params)
+        html_comments = await self._fetch_comments_html(subreddit, post_id, fetch_limit)
+        if html_comments:
+            return html_comments
+        data = await self._reddit_get(url, params)
         if not data or not isinstance(data, list) or len(data) < 2:
             return []
 
@@ -558,11 +580,10 @@ class RedditScraper(BaseScraper):
         params = {"limit": fetch_limit, "sort": "top"}
 
         try:
-            response = await self.client.get(
+            response = await self._get_with_retry(
                 url,
-                params=params,
-                headers=self._headers("text/html,application/xhtml+xml,*/*"),
-                follow_redirects=True,
+                params,
+                self._headers("text/html,application/xhtml+xml,*/*"),
             )
             response.raise_for_status()
         except httpx.HTTPError as e:
@@ -674,21 +695,38 @@ class RedditScraper(BaseScraper):
     async def _get_with_retry(
         self, url: str, params: dict, headers: dict
     ) -> httpx.Response:
-        """GET a Reddit URL, retrying once after Retry-After on HTTP 429."""
-        response = await self.client.get(
-            url, params=params, headers=headers, follow_redirects=True,
-        )
-        if response.status_code == 429:
-            retry_after = retry_delay_within_budget(response.headers.get("Retry-After"))
-            if retry_after is None:
-                logger.warning("Reddit requested more than 60s of backoff; skipping retry")
-                return response
-            logger.warning("Reddit rate limited, retrying after %gs", retry_after)
-            await asyncio.sleep(retry_after)
-            response = await self.client.get(
-                url, params=params, headers=headers, follow_redirects=True,
-            )
-        return response
+        """Send every Reddit request: one at a time, paced, capped, and stopped on refusal.
+
+        HTTP 429 is retried once after Retry-After. A longer wait, a second 429, or a
+        rejected login ends the run instead of moving on to another route.
+        """
+        async with self._request_lock:
+            for retrying in (False, True):
+                if self._stop_reason:
+                    raise RedditStoppedError(self._stop_reason)
+                if self._request_count >= MAX_REQUESTS_PER_RUN:
+                    raise self._stop(f"reached the limit of {MAX_REQUESTS_PER_RUN} requests per run")
+                if self._request_count:
+                    await _pause()
+                self._request_count += 1
+                response = await self.client.get(url, params=params, headers=headers, follow_redirects=True)
+                self._request_count += len(response.history)
+
+                if response.status_code == 429:
+                    retry_after = retry_delay_within_budget(response.headers.get("Retry-After"))
+                    if retry_after is None:
+                        raise self._stop("Reddit asked for more than 60s of backoff (HTTP 429)")
+                    if retrying:
+                        raise self._stop("Reddit is still rate limiting after a retry (HTTP 429)")
+                    logger.warning("Reddit rate limited, retrying after %gs", retry_after)
+                    await asyncio.sleep(retry_after)
+                    continue
+                break
+
+            if self._session and (response.status_code == 403 or _is_login_page(response)):
+                reason = "redirected to login" if _is_login_page(response) else "HTTP 403"
+                raise self._stop(f"the saved Reddit session was not accepted ({reason}); export a fresh cookie file")
+            return response
 
     async def _reddit_get(self, url: str, params: dict) -> Optional[Any]:
         response = await self._get_with_retry(url, params, self._headers())
